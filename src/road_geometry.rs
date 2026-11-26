@@ -14,6 +14,187 @@ pub enum MarkingType {
 #[allow(dead_code)]
 pub const ROAD_EDGE_WIDTH: f32 = 6.0;
 
+#[allow(dead_code)]
+pub const TURN_ARC_APPROX_TOLERANCE: f32 = 0.75;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
+pub struct TurnArc {
+    pub center: Vec2,
+    pub radius: f32,
+    pub start_angle: f32,
+    pub sweep: f32,
+}
+
+#[allow(dead_code)]
+impl TurnArc {
+    pub fn point(&self, fraction: f32) -> Vec2 {
+        let angle = self.start_angle + self.sweep * fraction.clamp(0.0, 1.0);
+        self.center
+            + Vec2::new(angle.cos(), angle.sin()) * self.radius
+    }
+
+    pub fn tangent(&self, fraction: f32) -> Vec2 {
+        let angle = self.start_angle + self.sweep * fraction.clamp(0.0, 1.0);
+        let tangent = Vec2::new(-angle.sin(), angle.cos()) * self.sweep.signum();
+        tangent.normalize_or_zero()
+    }
+
+    pub fn angle_degrees(&self) -> f32 {
+        self.sweep.abs().to_degrees()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
+pub struct ArcBezierPiece {
+    pub p0: Vec2,
+    pub p1: Vec2,
+    pub p2: Vec2,
+    pub p3: Vec2,
+}
+
+pub fn minimum_turn_radius(speed_mps: f32, half_width: f32, elevation: f32, friction: f32) -> f32 {
+    let by_speed = speed_mps * speed_mps
+        / (9.81 * (elevation + friction).max(f32::EPSILON));
+    by_speed.max(half_width * 1.2)
+}
+
+#[allow(dead_code)]
+pub fn turn_radius_fits(radius: f32, speed_mps: f32, half_width: f32, elevation: f32, friction: f32) -> bool {
+    radius.is_finite()
+        && radius >= minimum_turn_radius(speed_mps, half_width, elevation, friction)
+}
+
+#[allow(dead_code)]
+pub fn limited_turn_radius(requested: f32, shorter_segment: f32, turn_angle: f32) -> Option<f32> {
+    let requested = requested.max(0.0);
+    let angle = turn_angle.abs().to_radians();
+    if requested <= 0.0 || shorter_segment <= 0.0 {
+        return None;
+    }
+    if angle >= 170.0_f32.to_radians() {
+        return Some(requested);
+    }
+    let tangent = (angle * 0.5).tan();
+    if tangent <= f32::EPSILON {
+        return None;
+    }
+    let limit = shorter_segment * 0.5 / tangent;
+    Some(requested.min(limit))
+}
+
+#[allow(dead_code)]
+pub fn arc_bezier_pieces(arc: TurnArc) -> Vec<ArcBezierPiece> {
+    let sweep = arc.sweep;
+    if sweep.abs() <= f32::EPSILON {
+        return Vec::new();
+    }
+    let mut pieces = Vec::new();
+    let count = ((sweep.abs().to_degrees() / 90.0).ceil() as usize).max(1);
+    let piece_sweep = sweep / count as f32;
+    for index in 0..count {
+        let a0 = arc.start_angle + piece_sweep * index as f32;
+        let a1 = arc.start_angle + piece_sweep * (index + 1) as f32;
+        let p0 = arc.center + Vec2::new(a0.cos(), a0.sin()) * arc.radius;
+        let p3 = arc.center + Vec2::new(a1.cos(), a1.sin()) * arc.radius;
+        let sign = piece_sweep.signum();
+        let k = 4.0 / 3.0 * (piece_sweep.abs() * 0.25).tan() * arc.radius;
+        let t0 = Vec2::new(-a0.sin(), a0.cos()) * sign;
+        let t1 = Vec2::new(-a1.sin(), a1.cos()) * sign;
+        pieces.push(ArcBezierPiece {
+            p0,
+            p1: p0 + t0 * k,
+            p2: p3 - t1 * k,
+            p3,
+        });
+    }
+    pieces
+}
+
+#[allow(dead_code)]
+pub fn arc_bezier_max_error(arc: &TurnArc, tolerance: f32) -> f32 {
+    let pieces = arc_bezier_pieces(*arc);
+    let mut max_error: f32 = 0.0;
+    for piece in pieces {
+        for step in 0..=20 {
+            let t = step as f32 / 20.0;
+            let inv = 1.0 - t;
+            let bezier = inv * inv * inv * piece.p0
+                + 3.0 * inv * inv * t * piece.p1
+                + 3.0 * inv * t * t * piece.p2
+                + t * t * t * piece.p3;
+            let radius = bezier.distance(arc.center);
+            max_error = max_error.max((radius - arc.radius).abs());
+        }
+    }
+    if max_error <= tolerance { max_error } else { max_error }
+}
+
+#[allow(dead_code)]
+pub fn sample_turn_arc(arc: TurnArc, degrees_step: f32) -> Vec<Vec2> {
+    let step = degrees_step.clamp(1.0, 10.0).to_radians();
+    let mut points = Vec::new();
+    let count = ((arc.sweep.abs() / step).ceil() as usize).max(1);
+    for index in 0..=count {
+        let fraction = index as f32 / count as f32;
+        points.push(arc.point(fraction));
+    }
+    points
+}
+
+fn cross2(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn fit_turn_arc(
+    start: Vec2,
+    end: Vec2,
+    start_tangent: Vec2,
+    end_tangent: Vec2,
+) -> Option<TurnArc> {
+    let d0 = start_tangent.normalize_or_zero();
+    let d1 = end_tangent.normalize_or_zero();
+    if d0.length_squared() <= f32::EPSILON || d1.length_squared() <= f32::EPSILON {
+        return None;
+    }
+    let n0 = Vec2::new(-d0.y, d0.x);
+    let n1 = Vec2::new(-d1.y, d1.x);
+    let denominator = cross2(n0, n1);
+    if denominator.abs() <= f32::EPSILON {
+        return None;
+    }
+    let offset = end - start;
+    let lambda = cross2(offset, n1) / denominator;
+    let center = start + n0 * lambda;
+    let r0 = start - center;
+    let r1 = end - center;
+    let radius = r0.length();
+    if radius <= f32::EPSILON || (radius - r1.length()).abs() > 0.75 {
+        return None;
+    }
+    let start_angle = r0.y.atan2(r0.x);
+    let end_angle = r1.y.atan2(r1.x);
+    let ccw_tangent = Vec2::new(-start_angle.sin(), start_angle.cos());
+    let sign = if d0.dot(ccw_tangent) >= 0.0 { 1.0 } else { -1.0 };
+    let mut sweep = end_angle - start_angle;
+    if sign > 0.0 {
+        while sweep < 0.0 {
+            sweep += std::f32::consts::TAU;
+        }
+    } else {
+        while sweep > 0.0 {
+            sweep -= std::f32::consts::TAU;
+        }
+    }
+    Some(TurnArc {
+        center,
+        radius,
+        start_angle,
+        sweep,
+    })
+}
+
 pub fn lane_width_at(lane: &LaneConfig, s: f32, segment_length: f32) -> f32 {
     if !lane.width.is_finite()
         || lane.width <= 0.0
@@ -263,6 +444,13 @@ pub fn cubic_point(segment: &RoadSegment, t: f32) -> Vec2 {
     if segment.kind == RoadKind::Straight {
         return segment.start.lerp(segment.end, t);
     }
+    if segment.kind == RoadKind::CircularArc {
+        if let Some(center) = segment.arc_center {
+            let angle = segment.arc_start_angle + segment.arc_sweep * t;
+            return center + Vec2::new(angle.cos(), angle.sin()) * segment.arc_radius;
+        }
+        return segment.end;
+    }
 
     let inv = 1.0 - t;
     inv * inv * inv * segment.start
@@ -281,6 +469,15 @@ pub fn cubic_tangent(segment: &RoadSegment, t: f32) -> Vec2 {
         } else {
             Vec2::new(1.0, 0.0)
         };
+    }
+    if segment.kind == RoadKind::CircularArc {
+        if segment.arc_center.is_some() {
+            let angle = segment.arc_start_angle + segment.arc_sweep * t;
+            let tangent = Vec2::new(-angle.sin(), angle.cos())
+                * segment.arc_sweep.signum();
+            return tangent.normalize_or_zero();
+        }
+        return Vec2::new(1.0, 0.0);
     }
 
     let inv = 1.0 - t;
@@ -302,6 +499,15 @@ pub fn cubic_first_derivative(segment: &RoadSegment, t: f32) -> Vec2 {
     if segment.kind == RoadKind::Straight {
         return segment.end - segment.start;
     }
+    if segment.kind == RoadKind::CircularArc {
+        if segment.arc_center.is_some() {
+            let angle = segment.arc_start_angle + segment.arc_sweep * t;
+            return Vec2::new(-angle.sin(), angle.cos())
+                * segment.arc_sweep
+                * segment.arc_radius;
+        }
+        return Vec2::new(0.0, 0.0);
+    }
 
     let inv = 1.0 - t;
     3.0 * inv * inv * (segment.control_start - segment.start)
@@ -315,6 +521,15 @@ pub fn cubic_second_derivative(segment: &RoadSegment, t: f32) -> Vec2 {
     if segment.kind == RoadKind::Straight {
         return Vec2::new(0.0, 0.0);
     }
+    if segment.kind == RoadKind::CircularArc {
+        if segment.arc_center.is_some() {
+            let angle = segment.arc_start_angle + segment.arc_sweep * t;
+            let radial =
+                Vec2::new(angle.cos(), angle.sin()) * segment.arc_radius;
+            return radial * -(segment.arc_sweep * segment.arc_sweep);
+        }
+        return Vec2::new(0.0, 0.0);
+    }
 
     let inv = 1.0 - t;
     6.0 * inv
@@ -326,6 +541,12 @@ pub fn cubic_second_derivative(segment: &RoadSegment, t: f32) -> Vec2 {
 #[allow(dead_code)]
 pub fn cubic_curvature(segment: &RoadSegment, t: f32) -> f32 {
     if segment.kind == RoadKind::Straight {
+        return 0.0;
+    }
+    if segment.kind == RoadKind::CircularArc {
+        if segment.arc_radius > f32::EPSILON {
+            return 1.0 / segment.arc_radius;
+        }
         return 0.0;
     }
 
@@ -354,6 +575,13 @@ pub fn cubic_radius(segment: &RoadSegment, t: f32) -> f32 {
 pub fn minimum_cubic_radius(segment: &RoadSegment, samples: usize) -> f32 {
     if segment.kind == RoadKind::Straight {
         return f32::INFINITY;
+    }
+    if segment.kind == RoadKind::CircularArc {
+        return if segment.arc_radius > f32::EPSILON {
+            segment.arc_radius
+        } else {
+            0.0
+        };
     }
 
     let mut minimum_radius = f32::INFINITY;
@@ -1088,6 +1316,77 @@ mod tests {
         assert!(lane_edge_offsets(&profile).iter().all(|value| *value == 0.0));
         assert!(lane_offsets(&profile).is_empty() || lane_offsets(&profile).iter().all(|value| value.is_finite()));
         assert!(road_width(&profile).is_finite());
+    }
+
+    #[test]
+    fn circular_turn_angles_and_radii_are_valid() {
+        for degrees in [45.0_f32, 90.0, 110.0, 160.0, 180.0, 270.0] {
+            let sweep = degrees.to_radians();
+            let arc = TurnArc {
+                center: Vec2::new(100.0, 100.0),
+                radius: 50.0,
+                start_angle: 0.0,
+                sweep,
+            };
+            let start = arc.point(0.0);
+            let end = arc.point(1.0);
+            assert!(end.distance(start) > 0.0);
+            assert!((arc.point(0.5).distance(arc.center) - arc.radius).abs() < 0.001);
+            assert!(arc.angle_degrees() >= degrees - 0.001);
+        }
+    }
+
+    #[test]
+    fn cubic_bezier_arc_splits_and_has_tangent_continuity() {
+        for degrees in [45.0_f32, 90.0, 110.0, 160.0, 180.0, 270.0] {
+            let arc = TurnArc {
+                center: Vec2::new(0.0, 0.0),
+                radius: 100.0,
+                start_angle: 0.0,
+                sweep: degrees.to_radians(),
+            };
+            let pieces = arc_bezier_pieces(arc);
+            assert!(!pieces.is_empty());
+            assert!(pieces.len() <= ((degrees / 90.0).ceil() as usize).max(1));
+            for pair in pieces.windows(2) {
+                assert!(pair[0].p3.distance(pair[1].p0) < 0.001);
+                let incoming = (pair[0].p3 - pair[0].p2).normalize();
+                let outgoing = (pair[1].p1 - pair[1].p0).normalize();
+                assert!((incoming.dot(outgoing) - 1.0).abs() < 0.05);
+            }
+            assert!(arc_bezier_max_error(&arc, 0.75) <= 0.75);
+        }
+    }
+
+    #[test]
+    fn turn_radius_formula_rejects_small_and_accepts_large() {
+        let r_min = minimum_turn_radius(13.89, 34.0, 0.0, 0.3);
+        assert!(turn_radius_fits(r_min, 13.89, 34.0, 0.0, 0.3));
+        assert!(!turn_radius_fits(r_min - 1.0, 13.89, 34.0, 0.0, 0.3));
+    }
+
+    #[test]
+    fn limited_turn_radius_respects_short_segment() {
+        let limited = limited_turn_radius(100.0, 80.0, 90.0).unwrap();
+        assert!(limited <= 40.0);
+        let direct = limited_turn_radius(100.0, 80.0, 180.0).unwrap();
+        assert_eq!(direct, 100.0);
+    }
+
+    #[test]
+    fn turn_arc_sample_step_is_three_to_five_degrees() {
+        let arc = TurnArc {
+            center: Vec2::new(0.0, 0.0),
+            radius: 100.0,
+            start_angle: 0.0,
+            sweep: 270.0_f32.to_radians(),
+        };
+        let points = sample_turn_arc(arc, 4.0);
+        assert!(points.len() >= 68);
+        for pair in points.windows(2) {
+            let midpoint = (pair[0] + pair[1]) * 0.5;
+            assert!(midpoint.distance(arc.center) >= 99.0);
+        }
     }
 
     #[test]

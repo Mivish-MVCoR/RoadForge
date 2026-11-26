@@ -95,6 +95,18 @@ fn sample_along_arc(
     if segment.start.distance(segment.end) <= f32::EPSILON {
         return vec![segment.start];
     }
+    if segment.kind == RoadKind::CircularArc {
+        let sweep = segment.arc_sweep.abs();
+        let degrees_step = 4.0_f32;
+        let radians_step = degrees_step.to_radians();
+        let count = ((sweep / radians_step).ceil() as usize).max(1);
+        let mut points = Vec::with_capacity(count + 1);
+        for index in 0..=count {
+            let fraction = index as f32 / count as f32;
+            points.push(cubic_point(segment, fraction));
+        }
+        return points;
+    }
 
     let mut points = vec![segment.start];
     let mut previous = segment.start;
@@ -416,7 +428,11 @@ pub fn road_render_key(segment: &RoadSegment) -> u64 {
         hash ^= value as u64;
         hash = hash.wrapping_mul(1099511628211u64);
     };
-    let kind = if segment.kind == RoadKind::Straight { 0 } else { 1 };
+    let kind = match segment.kind {
+        RoadKind::Straight => 0,
+        RoadKind::Curved => 1,
+        RoadKind::CircularArc => 2,
+    };
     add(kind);
     for value in [
         segment.start.x,

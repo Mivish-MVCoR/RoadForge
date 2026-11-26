@@ -7,6 +7,7 @@ pub const DEFAULT_LANE_TAPER_LENGTH: f32 = 24.0;
 pub enum RoadKind {
     Straight,
     Curved,
+    CircularArc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -222,6 +223,10 @@ pub struct RoadSegment {
     pub control_start: Vec2,
     pub control_end: Vec2,
     pub profile: RoadProfile,
+    pub arc_center: Option<Vec2>,
+    pub arc_radius: f32,
+    pub arc_start_angle: f32,
+    pub arc_sweep: f32,
 }
 
 impl RoadSegment {
@@ -233,6 +238,10 @@ impl RoadSegment {
             control_start: start,
             control_end: end,
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         }
     }
 
@@ -244,6 +253,32 @@ impl RoadSegment {
             control_start,
             control_end,
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
+        }
+    }
+
+    pub fn circular_arc(
+        start: Vec2,
+        end: Vec2,
+        center: Vec2,
+        radius: f32,
+        start_angle: f32,
+        sweep: f32,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            kind: RoadKind::CircularArc,
+            control_start: start,
+            control_end: end,
+            profile: RoadProfile::default(),
+            arc_center: Some(center),
+            arc_radius: radius,
+            arc_start_angle: start_angle,
+            arc_sweep: sweep,
         }
     }
 

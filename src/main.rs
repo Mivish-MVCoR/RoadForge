@@ -24,7 +24,12 @@ use road_presets::{
 };
 
 mod road_geometry;
-use road_geometry::{cubic_point, cubic_tangent};
+use road_geometry::{
+    cubic_point,
+    cubic_tangent,
+    fit_turn_arc,
+    minimum_turn_radius,
+};
 
 fn window_conf() -> Conf {
     Conf {
@@ -54,6 +59,10 @@ mod road_join_tests {
             control_start: start,
             control_end: end,
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         };
         assert!((cubic_point(&road, 0.5).y - 0.0).abs() < 0.001);
     }
@@ -67,6 +76,10 @@ mod road_join_tests {
             control_start: vec2(70.0, 0.0),
             control_end: vec2(100.0, 30.0),
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         };
         assert_eq!(cubic_point(&road, 0.0), road.start);
         assert_eq!(cubic_point(&road, 1.0), road.end);
@@ -81,6 +94,10 @@ mod road_join_tests {
             control_start: vec2(0.0, 0.0),
             control_end: vec2(100.0, 0.0),
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         };
         assert!((cubic_tangent(&road, 0.0).x - 1.0).abs() < 0.001);
         assert!((cubic_tangent(&road, 1.0).x - 1.0).abs() < 0.001);
@@ -437,6 +454,23 @@ fn curved_segment_with_tangents(
     let end_direction = end_snap
         .map(|snap| curve_tangent_for_snap(snap, chord))
         .unwrap_or(chord);
+
+    if let Some(fitted) = fit_turn_arc(
+        start,
+        end,
+        start_direction,
+        end_direction,
+    ) {
+        return RoadSegment::circular_arc(
+            start,
+            end,
+            fitted.center,
+            fitted.radius,
+            fitted.start_angle,
+            fitted.sweep,
+        );
+    }
+
     let base_handle = (length * 0.45).min(240.0);
     RoadSegment::curved(
         start,
@@ -477,6 +511,10 @@ fn build_demo_network(cx: f32, cy: f32) -> (Vec<RoadSegment>, Vec<RoadIntersecti
             control_start: Vec2::new(cx - 520.0, cy - 170.0),
             control_end: Vec2::new(cx - 120.0, cy - 170.0),
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         },
         RoadSegment {
             start: Vec2::new(cx - 120.0, cy - 170.0),
@@ -485,6 +523,10 @@ fn build_demo_network(cx: f32, cy: f32) -> (Vec<RoadSegment>, Vec<RoadIntersecti
             control_start: Vec2::new(cx - 120.0, cy - 170.0),
             control_end: Vec2::new(cx - 120.0, cy + 170.0),
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         },
         RoadSegment {
             start: Vec2::new(cx - 120.0, cy - 170.0),
@@ -493,6 +535,10 @@ fn build_demo_network(cx: f32, cy: f32) -> (Vec<RoadSegment>, Vec<RoadIntersecti
             control_start: Vec2::new(cx - 20.0, cy - 170.0),
             control_end: Vec2::new(cx + 200.0, cy - 170.0),
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         },
         RoadSegment {
             start: Vec2::new(cx - 120.0, cy - 170.0),
@@ -501,6 +547,10 @@ fn build_demo_network(cx: f32, cy: f32) -> (Vec<RoadSegment>, Vec<RoadIntersecti
             control_start: Vec2::new(cx - 120.0, cy - 170.0),
             control_end: Vec2::new(cx - 120.0, cy - 460.0),
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         },
         RoadSegment {
             start: Vec2::new(cx - 120.0, cy + 170.0),
@@ -509,6 +559,10 @@ fn build_demo_network(cx: f32, cy: f32) -> (Vec<RoadSegment>, Vec<RoadIntersecti
             control_start: Vec2::new(cx - 120.0, cy + 170.0),
             control_end: Vec2::new(cx + 300.0, cy + 170.0),
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         },
         RoadSegment {
             start: Vec2::new(cx - 120.0, cy + 170.0),
@@ -517,6 +571,10 @@ fn build_demo_network(cx: f32, cy: f32) -> (Vec<RoadSegment>, Vec<RoadIntersecti
             control_start: Vec2::new(cx - 120.0, cy + 170.0),
             control_end: Vec2::new(cx - 120.0, cy + 470.0),
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         },
         RoadSegment {
             start: Vec2::new(cx - 120.0, cy + 170.0),
@@ -525,6 +583,10 @@ fn build_demo_network(cx: f32, cy: f32) -> (Vec<RoadSegment>, Vec<RoadIntersecti
             control_start: Vec2::new(cx + 20.0, cy + 170.0),
             control_end: Vec2::new(cx + 300.0, cy + 330.0),
             profile: RoadProfile::default(),
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         },
     ];
     let intersections = vec![
@@ -535,7 +597,7 @@ fn build_demo_network(cx: f32, cy: f32) -> (Vec<RoadSegment>, Vec<RoadIntersecti
 }
 
 fn closest_point_on_segment(point: Vec2, segment: &RoadSegment) -> Option<Vec2> {
-    if matches!(segment.kind, RoadKind::Curved) {
+    if matches!(segment.kind, RoadKind::Curved | RoadKind::CircularArc) {
         let mut closest = segment.start;
         let mut closest_distance = point.distance(closest);
         for step in 1..=40 {
@@ -753,6 +815,10 @@ fn merge_collinear_segment(roads: &mut Vec<RoadSegment>, segment: RoadSegment) {
             control_start: merged.start + axis * min_scalar,
             control_end: merged.start + axis * max_scalar,
             profile: merged.profile,
+            arc_center: None,
+            arc_radius: 0.0,
+            arc_start_angle: 0.0,
+            arc_sweep: 0.0,
         };
         roads.remove(index);
     }
@@ -1174,6 +1240,13 @@ async fn main() {
                         let (mut preview, preview_intersections) =
                             snap_segment_to_network(raw_preview, &roads, &intersections);
                         preview.profile = preset_profile(selected_preset);
+                        let turn_rejected = if preview.kind == RoadKind::CircularArc {
+                            let half_width = preview.profile.width * 0.5;
+                            let r_min = minimum_turn_radius(13.89, half_width, 0.0, 0.3);
+                            preview.arc_radius < r_min
+                        } else {
+                            false
+                        };
                         set_camera(&camera);
                         if let Some(mesh) =
                             build_solid_road_mesh(&preview, &road_render_config)
@@ -1185,8 +1258,31 @@ async fn main() {
                         {
                             draw_mesh(&mesh);
                         }
+                        if turn_rejected {
+                            if let Some(center) = preview.arc_center {
+                                draw_circle_lines(
+                                    center.x,
+                                    center.y,
+                                    preview.arc_radius.max(1.0),
+                                    3.0,
+                                    Color::new(1.0, 0.20, 0.20, 0.95),
+                                );
+                            }
+                            draw_text_ex(
+                                "Turn radius is too small",
+                                mouse.x + 18.0,
+                                mouse.y - 16.0,
+                                TextParams {
+                                    font: Some(&ui_font),
+                                    font_size: 16,
+                                    font_scale: 1.0,
+                                    color: Color::new(1.0, 0.20, 0.20, 1.0),
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         set_default_camera();
-                        if is_mouse_button_released(MouseButton::Left) {
+                        if is_mouse_button_released(MouseButton::Left) && !turn_rejected {
                             let dx = preview.end.x - preview.start.x;
                             let dy = preview.end.y - preview.start.y;
                             if dx.abs().max(dy.abs()) >= 20.0 {
@@ -1195,6 +1291,9 @@ async fn main() {
                                 }
                                 merge_collinear_segment(&mut roads, preview);
                             }
+                            road_start = None;
+                        }
+                        if is_mouse_button_released(MouseButton::Left) && turn_rejected {
                             road_start = None;
                         }
                     }
