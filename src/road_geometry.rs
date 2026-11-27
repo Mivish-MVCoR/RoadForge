@@ -267,12 +267,16 @@ pub fn lane_width_at(lane: &LaneConfig, s: f32, segment_length: f32) -> f32 {
         0.0
     };
 
-    let start_factor = if taper_fraction <= f32::EPSILON {
+    let start_factor = if lane.start <= f32::EPSILON {
+        1.0
+    } else if taper_fraction <= f32::EPSILON {
         if s >= lane.start { 1.0 } else { 0.0 }
     } else {
         smoothstep(lane.start, lane.start + taper_fraction, s)
     };
-    let end_factor = if taper_fraction <= f32::EPSILON {
+    let end_factor = if lane.end >= 1.0 - f32::EPSILON {
+        1.0
+    } else if taper_fraction <= f32::EPSILON {
         if s <= lane.end { 1.0 } else { 0.0 }
     } else {
         1.0 - smoothstep(lane.end - taper_fraction, lane.end, s)
@@ -1079,6 +1083,29 @@ mod tests {
         assert_eq!(lane_width_at(&lane, 0.25, 100.0), 0.0);
         assert_eq!(lane_width_at(&lane, 0.75, 100.0), 0.0);
         assert_eq!(lane_width_at(&lane, 0.5, 100.0), 34.0);
+    }
+
+    #[test]
+    fn taper_lane_has_full_width_at_the_untapered_end() {
+        let opening_lane = LaneConfig {
+            start: 0.5,
+            end: 1.0,
+            taper_length: 20.0,
+            ..LaneConfig::normal(34.0, LaneDirection::Forward)
+        };
+        let closing_lane = LaneConfig {
+            start: 0.0,
+            end: 0.5,
+            taper_length: 20.0,
+            ..LaneConfig::normal(34.0, LaneDirection::Forward)
+        };
+
+        assert_eq!(lane_width_at(&opening_lane, 0.0, 100.0), 0.0);
+        assert_eq!(lane_width_at(&opening_lane, 1.0, 100.0), 34.0);
+
+        assert_eq!(lane_width_at(&closing_lane, 0.0, 100.0), 34.0);
+        assert_eq!(lane_width_at(&closing_lane, 0.25, 100.0), 34.0);
+        assert_eq!(lane_width_at(&closing_lane, 1.0, 100.0), 0.0);
     }
 
     #[test]

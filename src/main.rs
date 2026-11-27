@@ -28,6 +28,7 @@ use road_mesh::{
 
 mod roads;
 use roads::{
+    LaneConfig,
     LaneDirection,
     RoadKind,
     RoadProfile,
@@ -1125,13 +1126,6 @@ fn lane_taper_profile(
         .filter(|lane| lane.direction == LaneDirection::Backward)
         .count();
     let forward_count = full_lane_count - backward_count;
-    let narrow_profile = if narrow_lane_count <= backward_count {
-        None
-    } else {
-        Some(narrow_lane_count)
-    };
-    let _ = narrow_profile;
-
     let backward_narrow_count = full_profile
         .lanes
         .iter()
@@ -1142,34 +1136,28 @@ fn lane_taper_profile(
     let forward_narrow_count = narrow_lane_count.saturating_sub(backward_narrow_count);
     let backward_extra_count = backward_count.saturating_sub(backward_narrow_count);
     let forward_extra_count = forward_count.saturating_sub(forward_narrow_count);
-    let taper_fraction = (24.0 / segment_length.max(f32::EPSILON)).clamp(0.05, 0.65);
+    const LANE_TRANSITION_LENGTH: f32 = 160.0;
+    let transition = LANE_TRANSITION_LENGTH
+        .min(segment_length * 0.45)
+        .max(24.0);
+    let tiny = 1.0e-4;
+    let apply = |lane: &mut LaneConfig| {
+        lane.taper_length = transition;
+        if taper_at_start {
+            lane.start = tiny;
+        } else {
+            lane.end = 1.0 - tiny;
+        }
+    };
     let mut lanes = full_profile.lanes.clone();
 
     for lane in lanes.iter_mut().take(backward_extra_count) {
-        lane.start = if taper_at_start {
-            taper_fraction.clamp(0.05, 0.65)
-        } else {
-            0.0
-        };
-        lane.end = if taper_at_start {
-            1.0
-        } else {
-            (1.0 - taper_fraction).clamp(0.35, 0.95)
-        };
+        apply(lane);
     }
 
     let forward_start = full_lane_count.saturating_sub(forward_extra_count);
     for lane in lanes.iter_mut().skip(forward_start) {
-        lane.start = if taper_at_start {
-            taper_fraction.clamp(0.05, 0.65)
-        } else {
-            0.0
-        };
-        lane.end = if taper_at_start {
-            1.0
-        } else {
-            (1.0 - taper_fraction).clamp(0.35, 0.95)
-        };
+        apply(lane);
     }
 
     RoadProfile {
@@ -1239,16 +1227,19 @@ fn apply_lane_taper_at_connection(roads: &mut [RoadSegment], segment: &mut RoadS
             || segment.end.distance(road.end) <= ROAD_MIDDLE_SNAP_RADIUS;
 
         if road.profile.lanes.len() > segment.profile.lanes.len() {
-            if connected_to_segment_start {
-                let length = road.end.distance(road.start);
+            let touches_road_start = segment.start.distance(road.start) <= ROAD_MIDDLE_SNAP_RADIUS
+                || segment.end.distance(road.start) <= ROAD_MIDDLE_SNAP_RADIUS;
+            let touches_road_end = segment.start.distance(road.end) <= ROAD_MIDDLE_SNAP_RADIUS
+                || segment.end.distance(road.end) <= ROAD_MIDDLE_SNAP_RADIUS;
+            let length = road.end.distance(road.start);
+            if touches_road_start {
                 road.profile = lane_taper_profile(
                     &road.profile,
                     segment.profile.lanes.len(),
                     length,
                     true,
                 );
-            } else if connected_to_segment_end {
-                let length = road.end.distance(road.start);
+            } else if touches_road_end {
                 road.profile = lane_taper_profile(
                     &road.profile,
                     segment.profile.lanes.len(),

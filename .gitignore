@@ -2,6 +2,5 @@
 /.rust/
 *.exe
 *.pdb
-CHANGELOG.md
 AGENTS.md
 Concept.txt

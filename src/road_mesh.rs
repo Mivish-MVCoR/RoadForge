@@ -12,7 +12,7 @@ use crate::road_geometry::{
     sample_turn_arc,
 };
 use crate::road_junction::{Junction, JUNCTION_INSET, STOP_LINE_WIDTH};
-use crate::roads::{LaneDirection, RoadKind, RoadSegment};
+use crate::roads::{LaneDirection, RoadKind, RoadProfile, RoadSegment};
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -337,6 +337,16 @@ fn add_line_segment(
     ]);
 }
 
+fn active_lane_ids(profile: &RoadProfile, s: f32, total_length: f32) -> Vec<usize> {
+    profile
+        .lanes
+        .iter()
+        .enumerate()
+        .filter(|(_, lane)| lane_width_at(lane, s, total_length) > f32::EPSILON)
+        .map(|(index, _)| index)
+        .collect()
+}
+
 pub fn build_road_markings_mesh(
     segment: &RoadSegment,
     config: &RoadRenderConfig,
@@ -420,26 +430,37 @@ pub fn build_road_markings_mesh_with_clips(
             continue;
         }
 
-        let active_lanes: Vec<_> = segment.profile.lanes.iter()
-            .filter(|lane| lane_width_at(lane, s, total_length) > f32::EPSILON)
-            .collect();
-        if active_lanes.len() < 2 {
+        let active_ids = active_lane_ids(&segment.profile, s, total_length);
+        let next_ids = active_lane_ids(&segment.profile, next_s, total_length);
+        if active_ids.len() < 2 {
             continue;
         }
         let edges = lane_edge_offsets_at_length(&segment.profile, s, total_length);
         let next_edges =
             lane_edge_offsets_at_length(&segment.profile, next_s, total_length);
 
-        for boundary in 1..edges.len() - 1 {
-            if boundary - 1 >= active_lanes.len() || boundary >= active_lanes.len() {
+        for boundary in 1..edges.len().saturating_sub(1) {
+            if boundary >= active_ids.len() {
                 continue;
             }
-            let marking = lane_marking_type(active_lanes[boundary - 1], active_lanes[boundary]);
+            let left_id = active_ids[boundary - 1];
+            let right_id = active_ids[boundary];
+            let Some(next_boundary) = next_ids
+                .windows(2)
+                .position(|pair| pair[0] == left_id && pair[1] == right_id)
+                .map(|index| index + 1)
+            else {
+                continue;
+            };
+            let marking = lane_marking_type(
+                &segment.profile.lanes[left_id],
+                &segment.profile.lanes[right_id],
+            );
             match marking {
                 MarkingType::YellowSolid => {
                     let offset_start = edges[boundary];
                     let offset_end = next_edges
-                        .get(boundary)
+                        .get(next_boundary)
                         .copied()
                         .unwrap_or(offset_start);
                     for (visible_start, visible_end) in
@@ -483,7 +504,7 @@ pub fn build_road_markings_mesh_with_clips(
                         }
                         let offset_start = edges[boundary];
                         let offset_end = next_edges
-                            .get(boundary)
+                            .get(next_boundary)
                             .copied()
                             .unwrap_or(offset_start);
                         for (visible_start, visible_end) in
@@ -789,6 +810,39 @@ mod tests {
     use crate::road_geometry::lane_edges_with_active_lanes_at_length;
     use crate::road_junction::{build_junction, inbound_lane_offsets, Junction, JunctionArm};
     use crate::roads::{LaneConfig, LaneDirection, RoadProfile};
+
+    #[test]
+    fn markings_keep_lane_identity_during_profile_taper() {
+        let profile = RoadProfile {
+            width: 136.0,
+            lanes: vec![
+                LaneConfig {
+                    start: 0.5,
+                    end: 1.0,
+                    ..LaneConfig::normal(34.0, LaneDirection::Backward)
+                },
+                LaneConfig::normal(34.0, LaneDirection::Backward),
+                LaneConfig::normal(34.0, LaneDirection::Forward),
+                LaneConfig {
+                    start: 0.0,
+                    end: 0.5,
+                    ..LaneConfig::normal(34.0, LaneDirection::Forward)
+                },
+            ],
+        };
+
+        let opening_ids = active_lane_ids(&profile, 0.75, 200.0);
+        let closing_ids = active_lane_ids(&profile, 0.25, 200.0);
+        assert_eq!(opening_ids, vec![0, 1, 2]);
+        assert_eq!(closing_ids, vec![1, 2, 3]);
+
+        assert!(opening_ids
+            .windows(2)
+            .any(|pair| pair == [1, 2]));
+        assert!(closing_ids
+            .windows(2)
+            .any(|pair| pair == [1, 2]));
+    }
 
     fn test_t_junction() -> crate::road_junction::Junction {
         let arm = |dir| JunctionArm {
