@@ -1,5 +1,7 @@
 use macroquad::prelude::Vec2;
 
+pub const MAX_NODE_DIRECTIONS: usize = 8;
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum RoadNodeKind {
     Endpoint,
@@ -13,7 +15,7 @@ pub enum RoadNodeKind {
 pub struct RoadNode {
     pub position: Vec2,
     pub kind: RoadNodeKind,
-    pub directions: [Vec2; 4],
+    pub directions: [Vec2; MAX_NODE_DIRECTIONS],
     pub direction_count: usize,
 }
 
@@ -132,16 +134,15 @@ pub fn rebuild_road_nodes(
             3 => RoadNodeKind::T,
             _ => RoadNodeKind::Cross,
         };
+        let mut packed = [Vec2::ZERO; MAX_NODE_DIRECTIONS];
+        for (slot, direction) in packed.iter_mut().zip(directions.iter()) {
+            *slot = *direction;
+        }
         nodes.push(RoadNode {
             position: anchor,
             kind,
-            directions: [
-                *directions.get(0).unwrap_or(&Vec2::new(1.0, 0.0)),
-                *directions.get(1).unwrap_or(&Vec2::new(-1.0, 0.0)),
-                *directions.get(2).unwrap_or(&Vec2::new(0.0, 1.0)),
-                *directions.get(3).unwrap_or(&Vec2::new(0.0, -1.0)),
-            ],
-            direction_count: degree,
+            directions: packed,
+            direction_count: degree.min(MAX_NODE_DIRECTIONS),
         });
     }
 
@@ -238,5 +239,20 @@ mod tests {
         assert!(nodes
             .iter()
             .any(|node| node.direction_count >= 4));
+    }
+
+    #[test]
+    fn five_way_node_keeps_all_directions() {
+        let links: Vec<RoadLink> = (0..5)
+            .map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / 5.0;
+                RoadLink {
+                    start: Vec2::ZERO,
+                    end: Vec2::new(angle.cos(), angle.sin()) * 200.0,
+                }
+            })
+            .collect();
+        let nodes = rebuild_road_nodes(&links, &[], 24.0);
+        assert!(nodes.iter().any(|node| node.direction_count == 5));
     }
 }

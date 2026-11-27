@@ -1,19 +1,38 @@
 use macroquad::prelude::*;
 mod road_network;
-use road_network::{rebuild_road_nodes, RoadLink};
+use road_network::{rebuild_road_nodes, RoadLink, RoadNode, RoadNodeKind};
+
+mod road_junction;
+use road_junction::{
+    build_junction,
+    inbound_lane_offsets,
+    JunctionArm,
+    JunctionArmSource,
+    JUNCTION_CORNER_RADIUS,
+};
 
 mod road_mesh;
 use road_mesh::{
-    build_junction_mesh,
+    build_junction_asphalt_mesh,
+    build_junction_markings_mesh,
+    build_road_markings_mesh_with_clips,
+    build_stop_lines_mesh,
     build_road_markings_mesh,
     build_solid_road_mesh,
+    road_markings_render_key,
     road_render_key,
+    RoadMarkingClip,
     RoadRenderCacheState,
     RoadRenderConfig,
 };
 
 mod roads;
-use roads::{RoadKind, RoadProfile, RoadSegment};
+use roads::{
+    LaneDirection,
+    RoadKind,
+    RoadProfile,
+    RoadSegment,
+};
 
 mod road_presets;
 use road_presets::{
@@ -27,8 +46,11 @@ mod road_geometry;
 use road_geometry::{
     cubic_point,
     cubic_tangent,
+    fit_arc_from_tangent,
     fit_turn_arc,
+    lane_edges_with_active_lanes_at_length,
     minimum_turn_radius,
+    TurnArc,
 };
 
 fn window_conf() -> Conf {
@@ -143,6 +165,207 @@ mod road_join_tests {
         );
     }
 
+    #[test]
+    fn long_curves_keep_tangent_influence_across_their_length() {
+        let road = curved_segment_with_tangents(
+            vec2(0.0, 0.0),
+            vec2(1000.0, 0.0),
+            Some(RoadSnap {
+                point: vec2(0.0, 0.0),
+                tangent: vec2(0.0, 1.0),
+                kind: RoadSnapKind::Endpoint,
+            }),
+            None,
+        );
+
+        assert_eq!(road.kind, RoadKind::CircularArc);
+        assert!((road.arc_radius - 500.0).abs() < 0.001);
+        assert!(cubic_point(&road, 0.5).y > 490.0);
+    }
+
+    #[test]
+    fn curve_with_only_end_snap_builds_arc_backwards() {
+        let road = curved_segment_with_tangents(
+            vec2(0.0, 0.0),
+            vec2(100.0, 0.0),
+            None,
+            Some(RoadSnap {
+                point: vec2(100.0, 0.0),
+                tangent: vec2(0.0, -1.0),
+                kind: RoadSnapKind::Endpoint,
+            }),
+        );
+
+        assert_eq!(road.kind, RoadKind::CircularArc);
+        assert!(cubic_point(&road, 0.0).distance(road.start) < 0.001);
+        assert!(cubic_point(&road, 1.0).distance(road.end) < 0.001);
+        assert!(cubic_tangent(&road, 1.0).dot(vec2(0.0, -1.0)) > 0.999);
+    }
+
+    #[test]
+    fn junction_arms_follow_the_roads_at_a_t_junction() {
+        let roads = vec![
+            RoadSegment::straight(vec2(-200.0, 0.0), vec2(200.0, 0.0)),
+            RoadSegment::straight(vec2(0.0, 0.0), vec2(0.0, 200.0)),
+        ];
+        let node = RoadNode {
+            position: vec2(0.0, 0.0),
+            kind: road_network::RoadNodeKind::T,
+            directions: [
+                vec2(1.0, 0.0),
+                vec2(0.0, 1.0),
+                vec2(-1.0, 0.0),
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+            ],
+            direction_count: 3,
+        };
+
+        let arms = junction_arms(&node, &roads);
+        assert_eq!(arms.len(), 3);
+        assert!(arms.iter().any(|arm| arm.dir.dot(vec2(1.0, 0.0)) > 0.99));
+        assert!(arms.iter().any(|arm| arm.dir.dot(vec2(0.0, 1.0)) > 0.99));
+        assert!(arms.iter().any(|arm| arm.dir.dot(vec2(-1.0, 0.0)) > 0.99));
+    }
+
+    #[test]
+    fn junction_arms_include_all_five_node_directions() {
+        let roads: Vec<_> = (0..5)
+            .map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / 5.0;
+                RoadSegment::straight(Vec2::ZERO, vec2(angle.cos(), angle.sin()) * 2000.0)
+            })
+            .collect();
+        let links: Vec<_> = roads
+            .iter()
+            .map(|road| RoadLink {
+                start: road.start,
+                end: road.end,
+            })
+            .collect();
+        let node = rebuild_road_nodes(&links, &[], ROAD_SNAP_RADIUS)
+            .into_iter()
+            .find(|node| node.direction_count == 5)
+            .expect("five-way node should retain each direction");
+
+        let arms = junction_arms(&node, &roads);
+        assert_eq!(arms.len(), 5);
+        let junction = build_junction(arms, JUNCTION_CORNER_RADIUS).unwrap();
+        assert_eq!(junction.corners.iter().flatten().count(), 5);
+    }
+
+    #[test]
+    fn junction_arms_use_curve_tangents_instead_of_endpoint_chords() {
+        let roads = vec![
+            RoadSegment::circular_arc(
+                vec2(0.0, 0.0),
+                vec2(100.0, -100.0),
+                vec2(100.0, 0.0),
+                100.0,
+                std::f32::consts::PI,
+                std::f32::consts::FRAC_PI_2,
+            ),
+            RoadSegment::straight(vec2(0.0, 0.0), vec2(200.0, 0.0)),
+            RoadSegment::straight(vec2(0.0, 0.0), vec2(0.0, 200.0)),
+        ];
+        let node = RoadNode {
+            position: vec2(0.0, 0.0),
+            kind: road_network::RoadNodeKind::T,
+            directions: [
+                vec2(1.0, -1.0).normalize(),
+                vec2(1.0, 0.0),
+                vec2(0.0, 1.0),
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+            ],
+            direction_count: 3,
+        };
+
+        let arms = junction_arms(&node, &roads);
+        assert_eq!(arms.len(), 3);
+        assert!(arms.iter().any(|arm| arm.dir.dot(vec2(0.0, -1.0)) > 0.99));
+    }
+
+    #[test]
+    fn collinear_roads_with_different_lane_profiles_remain_separate() {
+        let existing = RoadSegment::straight(vec2(0.0, 0.0), vec2(100.0, 0.0));
+        let mut new_road = RoadSegment::straight(vec2(100.0, 0.0), vec2(200.0, 0.0));
+        new_road.profile = preset_profile(RoadPresetId::TwoLanes);
+        let mut roads = vec![existing];
+
+        merge_collinear_segment(&mut roads, new_road);
+
+        assert_eq!(roads.len(), 2);
+        assert_eq!(roads[0].profile.lanes.len(), 4);
+        assert_eq!(roads[1].profile.lanes.len(), 2);
+    }
+
+    #[test]
+    fn four_to_two_connection_tapers_outer_lanes_not_inner_lanes() {
+        let mut road = RoadSegment::straight(vec2(0.0, 0.0), vec2(200.0, 0.0));
+        road.profile = preset_profile(RoadPresetId::FourLanes);
+        let narrow = preset_profile(RoadPresetId::TwoLanes);
+        let tapered = lane_taper_profile(&road.profile, narrow.lanes.len(), 200.0, false);
+
+        assert_eq!(tapered.lanes.len(), 4);
+        assert!(tapered.lanes[0].end < 1.0);
+        assert!(tapered.lanes[3].end < 1.0);
+        assert_eq!(tapered.lanes[1].start, 0.0);
+        assert_eq!(tapered.lanes[1].end, 1.0);
+        assert_eq!(tapered.lanes[2].start, 0.0);
+        assert_eq!(tapered.lanes[2].end, 1.0);
+    }
+
+    #[test]
+    fn collinear_roads_always_remain_separate_drawn_pieces() {
+        let existing = RoadSegment::straight(vec2(0.0, 0.0), vec2(100.0, 0.0));
+        let new_road = RoadSegment::straight(vec2(100.0, 0.0), vec2(200.0, 0.0));
+        let mut roads = vec![existing];
+
+        merge_collinear_segment(&mut roads, new_road);
+
+        assert_eq!(roads.len(), 2);
+        assert_eq!(roads[0].start, vec2(0.0, 0.0));
+        assert_eq!(roads[1].start, vec2(100.0, 0.0));
+    }
+
+    #[test]
+    fn collinear_roads_with_two_and_four_lanes_remain_separate_in_reverse() {
+        let mut existing = RoadSegment::straight(vec2(0.0, 0.0), vec2(100.0, 0.0));
+        existing.profile = preset_profile(RoadPresetId::TwoLanes);
+        let new_road = RoadSegment::straight(vec2(100.0, 0.0), vec2(200.0, 0.0));
+        let mut roads = vec![existing];
+
+        merge_collinear_segment(&mut roads, new_road);
+
+        assert_eq!(roads.len(), 2);
+        assert_eq!(roads[0].profile.lanes.len(), 2);
+        assert_eq!(roads[1].profile.lanes.len(), 4);
+    }
+
+    #[test]
+    fn one_lane_roads_never_create_lane_taper() {
+        let mut existing = RoadSegment::straight(vec2(0.0, 0.0), vec2(100.0, 0.0));
+        existing.profile = preset_profile(RoadPresetId::OneLane);
+        let new_road = RoadSegment::straight(vec2(100.0, 0.0), vec2(200.0, 0.0));
+        let mut roads = vec![existing];
+
+        merge_collinear_segment(&mut roads, new_road);
+
+        assert_eq!(roads.len(), 2);
+        assert_eq!(roads[0].profile.lanes.len(), 1);
+        assert_eq!(roads[1].profile.lanes.len(), 4);
+        assert!(roads.iter().all(|road| road.profile.lanes.iter().all(|lane| {
+            lane.start == 0.0 && lane.end == 1.0
+        })));
+    }
+
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -238,6 +461,8 @@ fn draw_bottom_toolbar(
     tool_mode: ToolMode,
     ui_font: &Font,
     selected_preset: RoadPresetId,
+    preset_icons: &[Option<Texture2D>; 4],
+    eraser_icon: &Option<Texture2D>,
 ) -> (ToolMode, RoadPresetId) {
     let toolbar_w = screen_width().min(1040.0);
     let toolbar_h = 64.0;
@@ -297,17 +522,37 @@ fn draw_bottom_toolbar(
             if is_selected { SKYBLUE } else { GRAY },
         );
 
-        let lane_width = 22.0 / preset.lanes.len().max(1) as f32;
-        let lane_y = tile_y + 12.0;
-        for lane_index in 0..preset.lanes.len() {
-            let lane_x = button_x + 10.0 + lane_index as f32 * lane_width;
-            draw_rectangle(
-                lane_x,
-                lane_y,
-                (lane_width - 1.0).max(2.0),
-                10.0,
-                Color::new(0.55, 0.58, 0.60, 1.0),
+        let icon = match preset.id {
+            RoadPresetId::OneLane => preset_icons[0].clone(),
+            RoadPresetId::TwoLanes => preset_icons[1].clone(),
+            RoadPresetId::FourLanes => preset_icons[2].clone(),
+            RoadPresetId::SixLanes => preset_icons[3].clone(),
+            RoadPresetId::OnePlusTwo | RoadPresetId::TwoPlusOne => None,
+        };
+        if let Some(icon) = icon {
+            draw_texture_ex(
+                &icon,
+                button_x + 5.0,
+                tile_y + 3.0,
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(32.0, 32.0)),
+                    ..Default::default()
+                },
             );
+        } else {
+            let lane_width = 22.0 / preset.lanes.len().max(1) as f32;
+            let lane_y = tile_y + 12.0;
+            for lane_index in 0..preset.lanes.len() {
+                let lane_x = button_x + 10.0 + lane_index as f32 * lane_width;
+                draw_rectangle(
+                    lane_x,
+                    lane_y,
+                    (lane_width - 1.0).max(2.0),
+                    10.0,
+                    Color::new(0.55, 0.58, 0.60, 1.0),
+                );
+            }
         }
         draw_text_ex(
             &format!("{} {}", preset.hotkey, preset.icon_label),
@@ -397,21 +642,18 @@ fn draw_bottom_toolbar(
         1.0,
         if tool_mode == ToolMode::Eraser { SKYBLUE } else { GRAY },
     );
-    draw_rectangle(
-        eraser_x + 22.0,
-        tile_y + 14.0,
-        23.0,
-        14.0,
-        Color::new(0.55, 0.58, 0.60, 1.0),
-    );
-    draw_line(
-        eraser_x + 18.0,
-        tile_y + 36.0,
-        eraser_x + 48.0,
-        tile_y + 36.0,
-        2.0,
-        Color::new(0.80, 0.82, 0.84, 1.0),
-    );
+    if let Some(icon) = eraser_icon {
+        draw_texture_ex(
+            icon,
+            eraser_x + 13.0,
+            tile_y + 2.0,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(38.0, 38.0)),
+                ..Default::default()
+            },
+        );
+    }
     draw_text_ex(
         "Erase",
         eraser_x + 16.0,
@@ -448,36 +690,43 @@ fn curved_segment_with_tangents(
     }
 
     let chord = delta / length;
-    let start_direction = start_snap
-        .map(|snap| curve_tangent_for_snap(snap, chord))
-        .unwrap_or(chord);
-    let end_direction = end_snap
-        .map(|snap| curve_tangent_for_snap(snap, chord))
-        .unwrap_or(chord);
-
-    if let Some(fitted) = fit_turn_arc(
-        start,
-        end,
-        start_direction,
-        end_direction,
-    ) {
-        return RoadSegment::circular_arc(
+    let arc = match (start_snap, end_snap) {
+        (Some(start_snap), None) => fit_arc_from_tangent(
             start,
             end,
-            fitted.center,
-            fitted.radius,
-            fitted.start_angle,
-            fitted.sweep,
-        );
-    }
+            curve_tangent_for_snap(start_snap, chord),
+        ),
+        (None, Some(end_snap)) => fit_arc_from_tangent(
+            end,
+            start,
+            -curve_tangent_for_snap(end_snap, chord),
+        )
+        .map(|arc| TurnArc {
+            start_angle: arc.start_angle + arc.sweep,
+            sweep: -arc.sweep,
+            ..arc
+        }),
+        (Some(start_snap), Some(end_snap)) => {
+            let start_direction = curve_tangent_for_snap(start_snap, chord);
+            let end_direction = curve_tangent_for_snap(end_snap, chord);
+            fit_turn_arc(start, end, start_direction, end_direction)
+                .or_else(|| fit_arc_from_tangent(start, end, start_direction))
+        }
+        (None, None) => None,
+    };
 
-    let base_handle = (length * 0.45).min(240.0);
-    RoadSegment::curved(
-        start,
-        end,
-        start + start_direction * base_handle,
-        end - end_direction * base_handle,
-    )
+    if let Some(arc) = arc {
+        RoadSegment::circular_arc(
+            start,
+            end,
+            arc.center,
+            arc.radius,
+            arc.start_angle,
+            arc.sweep,
+        )
+    } else {
+        RoadSegment::straight(start, end)
+    }
 }
 
 fn curve_tangent_for_snap(snap: RoadSnap, chord: Vec2) -> Vec2 {
@@ -696,6 +945,124 @@ fn snap_to_road_network(point: Vec2, roads: &[RoadSegment]) -> Option<RoadSnap> 
     closest
 }
 
+fn road_arc_length_to_t(segment: &RoadSegment, end_t: f32) -> f32 {
+    let end_t = end_t.clamp(0.0, 1.0);
+    let mut previous_t = 0.0;
+    let mut previous = cubic_point(segment, 0.0);
+    let mut length = 0.0;
+    for step in 1..=64 {
+        let t = (step as f32 / 64.0).min(end_t);
+        if t <= previous_t {
+            break;
+        }
+        let point = cubic_point(segment, t);
+        length += previous.distance(point);
+        previous = point;
+        previous_t = t;
+        if t >= end_t {
+            break;
+        }
+    }
+    length
+}
+
+fn junction_arms(node: &RoadNode, roads: &[RoadSegment]) -> Vec<JunctionArm> {
+    let node_directions = node
+        .directions
+        .iter()
+        .take(node.direction_count)
+        .map(|direction| direction.normalize_or_zero())
+        .filter(|direction| *direction != Vec2::ZERO)
+        .collect::<Vec<_>>();
+    let mut candidates = Vec::<(f32, f32, JunctionArm)>::new();
+    for (road_index, road) in roads.iter().enumerate() {
+        let mut nearest_t = 0.0f32;
+        let mut nearest = f32::MAX;
+        for step in 0..=40 {
+            let t = step as f32 / 40.0;
+            let distance = cubic_point(road, t).distance(node.position);
+            if distance < nearest {
+                nearest = distance;
+                nearest_t = t;
+            }
+        }
+        if nearest > ROAD_SNAP_RADIUS * 1.5 {
+            continue;
+        }
+
+        let total_length = road_arc_length_to_t(road, 1.0).max(1.0);
+        let distance_along = road_arc_length_to_t(road, nearest_t);
+        let active_lane_edges = lane_edges_with_active_lanes_at_length(
+            &road.profile,
+            distance_along / total_length,
+            total_length,
+        );
+        let (Some(first), Some(last)) = (active_lane_edges.first(), active_lane_edges.last()) else {
+            continue;
+        };
+
+        let start_distance = node.position.distance(road.start);
+        let end_distance = node.position.distance(road.end);
+        let directions = if start_distance <= ROAD_SNAP_RADIUS
+            && start_distance <= end_distance
+        {
+            vec![(cubic_tangent(road, 0.0), road.end, true)]
+        } else if end_distance <= ROAD_SNAP_RADIUS {
+            vec![(-cubic_tangent(road, 1.0), road.start, false)]
+        } else {
+            let tangent = cubic_tangent(road, nearest_t);
+            vec![(tangent, road.end, true), (-tangent, road.start, false)]
+        };
+
+        for (direction, far, forward) in directions {
+            let direction = direction.normalize_or_zero();
+            if direction == Vec2::ZERO {
+                continue;
+            }
+            let (pos, neg) = if forward {
+                (last.2, first.1)
+            } else {
+                (-first.1, -last.2)
+            };
+            let arm = JunctionArm {
+                dir: direction,
+                pos,
+                neg,
+                max_cut: (node.position.distance(far) * 0.5).max(1.0),
+                stop_line_offsets: inbound_lane_offsets(&active_lane_edges, forward),
+                source: Some(JunctionArmSource {
+                    road_index,
+                    distance_along,
+                    total_length,
+                    follows_segment: forward,
+                }),
+            };
+            let alignment = node_directions
+                .iter()
+                .map(|node_direction| node_direction.dot(direction).abs())
+                .fold(0.0_f32, f32::max);
+            if let Some((distance, existing_alignment, existing)) = candidates
+                .iter_mut()
+                .find(|(_, _, existing)| existing.dir.dot(direction) > 0.995)
+            {
+                if nearest < *distance
+                    || (nearest == *distance && alignment > *existing_alignment)
+                {
+                    *distance = nearest;
+                    *existing_alignment = alignment;
+                    *existing = arm;
+                }
+            } else {
+                candidates.push((nearest, alignment, arm));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .map(|(_, _, arm)| arm)
+        .collect()
+}
+
 fn merge_snap_point(mut point: Vec2, roads: &[RoadSegment]) -> Vec2 {
     if let Some(snap) = snap_to_road_network(point, roads) {
         point = snap.point;
@@ -738,92 +1105,181 @@ fn align_straight_preview(
     RoadSegment::straight(aligned_start, aligned_end)
 }
 
-fn merge_collinear_segment(roads: &mut Vec<RoadSegment>, segment: RoadSegment) {
-    if !matches!(segment.kind, RoadKind::Straight) {
-        roads.push(segment);
+fn lane_taper_profile(
+    full_profile: &RoadProfile,
+    narrow_lane_count: usize,
+    segment_length: f32,
+    taper_at_start: bool,
+) -> RoadProfile {
+    let full_lane_count = full_profile.lanes.len();
+    if full_lane_count <= 1
+        || narrow_lane_count <= 1
+        || narrow_lane_count >= full_lane_count
+    {
+        return full_profile.clone();
+    }
+
+    let backward_count = full_profile
+        .lanes
+        .iter()
+        .filter(|lane| lane.direction == LaneDirection::Backward)
+        .count();
+    let forward_count = full_lane_count - backward_count;
+    let narrow_profile = if narrow_lane_count <= backward_count {
+        None
+    } else {
+        Some(narrow_lane_count)
+    };
+    let _ = narrow_profile;
+
+    let backward_narrow_count = full_profile
+        .lanes
+        .iter()
+        .take(backward_count)
+        .filter(|lane| lane.direction == LaneDirection::Backward)
+        .count()
+        .min(narrow_lane_count / 2);
+    let forward_narrow_count = narrow_lane_count.saturating_sub(backward_narrow_count);
+    let backward_extra_count = backward_count.saturating_sub(backward_narrow_count);
+    let forward_extra_count = forward_count.saturating_sub(forward_narrow_count);
+    let taper_fraction = (24.0 / segment_length.max(f32::EPSILON)).clamp(0.05, 0.65);
+    let mut lanes = full_profile.lanes.clone();
+
+    for lane in lanes.iter_mut().take(backward_extra_count) {
+        lane.start = if taper_at_start {
+            taper_fraction.clamp(0.05, 0.65)
+        } else {
+            0.0
+        };
+        lane.end = if taper_at_start {
+            1.0
+        } else {
+            (1.0 - taper_fraction).clamp(0.35, 0.95)
+        };
+    }
+
+    let forward_start = full_lane_count.saturating_sub(forward_extra_count);
+    for lane in lanes.iter_mut().skip(forward_start) {
+        lane.start = if taper_at_start {
+            taper_fraction.clamp(0.05, 0.65)
+        } else {
+            0.0
+        };
+        lane.end = if taper_at_start {
+            1.0
+        } else {
+            (1.0 - taper_fraction).clamp(0.35, 0.95)
+        };
+    }
+
+    RoadProfile {
+        width: lanes.iter().map(|lane| lane.width).sum(),
+        lanes,
+    }
+}
+
+fn preview_lane_taper(preview: &RoadSegment, roads: &[RoadSegment]) -> RoadSegment {
+    let mut tapered_preview = preview.clone();
+    if preview.profile.lanes.len() <= 1 {
+        return tapered_preview;
+    }
+
+    for road in roads {
+        if road.profile.lanes.len() <= 1 {
+            continue;
+        }
+        if road.profile.lanes.len() == preview.profile.lanes.len() {
+            continue;
+        }
+
+        let connected_to_start = preview.start.distance(road.start) <= ROAD_MIDDLE_SNAP_RADIUS
+            || preview.start.distance(road.end) <= ROAD_MIDDLE_SNAP_RADIUS;
+        let connected_to_end = preview.end.distance(road.start) <= ROAD_MIDDLE_SNAP_RADIUS
+            || preview.end.distance(road.end) <= ROAD_MIDDLE_SNAP_RADIUS;
+
+        if preview.profile.lanes.len() > road.profile.lanes.len() {
+            if connected_to_start {
+                let length = preview.end.distance(preview.start);
+                tapered_preview.profile = lane_taper_profile(
+                    &preview.profile,
+                    road.profile.lanes.len(),
+                    length,
+                    true,
+                );
+            } else if connected_to_end {
+                let length = preview.end.distance(preview.start);
+                tapered_preview.profile = lane_taper_profile(
+                    &preview.profile,
+                    road.profile.lanes.len(),
+                    length,
+                    false,
+                );
+            }
+        }
+    }
+
+    tapered_preview
+}
+
+fn apply_lane_taper_at_connection(roads: &mut [RoadSegment], segment: &mut RoadSegment) {
+    if segment.profile.lanes.len() <= 1 {
         return;
     }
 
-    let mut merged = segment;
-
-    loop {
-        let mut found_index = None;
-        for (index, road) in roads.iter().enumerate() {
-            if !matches!(road.kind, RoadKind::Straight) {
-                continue;
-            }
-
-            let merged_delta = merged.end - merged.start;
-            let merged_length = merged_delta.length();
-            if merged_length < 0.1 {
-                continue;
-            }
-            let axis = merged_delta / merged_length;
-            let road_delta = road.end - road.start;
-            let road_length = road_delta.length();
-            if road_length < 0.1 {
-                continue;
-            }
-            let parallel = axis.dot(road_delta / road_length).abs() >= 0.995;
-            let distance_from_axis =
-                ((road.start - merged.start).x * -axis.y
-                    + (road.start - merged.start).y * axis.x)
-                    .abs();
-            let min_merged = 0.0f32;
-            let max_merged = merged_length;
-            let road_a = (road.start - merged.start).dot(axis);
-            let road_b = (road.end - merged.start).dot(axis);
-            let min_road = road_a.min(road_b);
-            let max_road = road_a.max(road_b);
-            let gap = if max_road < min_merged {
-                min_merged - max_road
-            } else if min_road > max_merged {
-                min_road - max_merged
-            } else {
-                0.0
-            };
-
-            if parallel && distance_from_axis <= 2.0 && gap <= ROAD_MIDDLE_SNAP_RADIUS * 2.0 {
-                found_index = Some(index);
-                break;
-            }
+    for road in roads.iter_mut() {
+        if road.profile.lanes.len() <= 1
+            || road.profile.lanes.len() == segment.profile.lanes.len()
+        {
+            continue;
         }
 
-        let Some(index) = found_index else {
-            break;
-        };
+        let connected_to_segment_start = segment.start.distance(road.start) <= ROAD_MIDDLE_SNAP_RADIUS
+            || segment.start.distance(road.end) <= ROAD_MIDDLE_SNAP_RADIUS;
+        let connected_to_segment_end = segment.end.distance(road.start) <= ROAD_MIDDLE_SNAP_RADIUS
+            || segment.end.distance(road.end) <= ROAD_MIDDLE_SNAP_RADIUS;
 
-        let road = roads[index].clone();
-        let merged_delta = merged.end - merged.start;
-        let merged_length = merged_delta.length();
-        let axis = if merged_length > 0.1 {
-            merged_delta / merged_length
-        } else {
-            Vec2::new(1.0, 0.0)
-        };
-        let mut min_scalar = 0.0f32;
-        let mut max_scalar = merged_length;
-        for point in [road.start, road.end] {
-            let scalar = (point - merged.start).dot(axis);
-            min_scalar = min_scalar.min(scalar);
-            max_scalar = max_scalar.max(scalar);
+        if road.profile.lanes.len() > segment.profile.lanes.len() {
+            if connected_to_segment_start {
+                let length = road.end.distance(road.start);
+                road.profile = lane_taper_profile(
+                    &road.profile,
+                    segment.profile.lanes.len(),
+                    length,
+                    true,
+                );
+            } else if connected_to_segment_end {
+                let length = road.end.distance(road.start);
+                road.profile = lane_taper_profile(
+                    &road.profile,
+                    segment.profile.lanes.len(),
+                    length,
+                    false,
+                );
+            }
+        } else if segment.profile.lanes.len() > road.profile.lanes.len() {
+            if connected_to_segment_start {
+                let length = segment.end.distance(segment.start);
+                segment.profile = lane_taper_profile(
+                    &segment.profile,
+                    road.profile.lanes.len(),
+                    length,
+                    true,
+                );
+            } else if connected_to_segment_end {
+                let length = segment.end.distance(segment.start);
+                segment.profile = lane_taper_profile(
+                    &segment.profile,
+                    road.profile.lanes.len(),
+                    length,
+                    false,
+                );
+            }
         }
-        merged = RoadSegment {
-            start: merged.start + axis * min_scalar,
-            end: merged.start + axis * max_scalar,
-            kind: RoadKind::Straight,
-            control_start: merged.start + axis * min_scalar,
-            control_end: merged.start + axis * max_scalar,
-            profile: merged.profile,
-            arc_center: None,
-            arc_radius: 0.0,
-            arc_start_angle: 0.0,
-            arc_sweep: 0.0,
-        };
-        roads.remove(index);
     }
+}
 
-    roads.push(merged);
+fn merge_collinear_segment(roads: &mut Vec<RoadSegment>, segment: RoadSegment) {
+    roads.push(segment);
 }
 
 fn segments_cross(a: &RoadSegment, b: &RoadSegment) -> Option<Vec2> {
@@ -929,17 +1385,18 @@ fn draw_cached_road_segment(
 fn draw_cached_road_markings(
     segment: &RoadSegment,
     config: &RoadRenderConfig,
+    clips: &[RoadMarkingClip],
     cache: &mut Vec<RoadMeshCacheEntry>,
     cache_state: &mut RoadRenderCacheState,
 ) {
-    let key = road_render_key(segment);
+    let key = road_markings_render_key(segment, clips);
     if let Some(entry) = cache.iter().find(|entry| entry.key == key) {
         draw_mesh(&entry.mesh);
         return;
     }
     let _ = cache_state.should_rebuild(key);
 
-    if let Some(mesh) = build_road_markings_mesh(segment, config) {
+    if let Some(mesh) = build_road_markings_mesh_with_clips(segment, config, clips) {
         draw_mesh(&mesh);
         cache.push(RoadMeshCacheEntry { key, mesh });
     }
@@ -956,10 +1413,13 @@ async fn main() {
     let english_font = load_ttf_font("assets/fonts/RoadForge-English.ttf")
         .await
         .expect("Failed to load RoadForge English font");
-    let road_tile = load_texture("assets/sprites/road_straight.png")
-        .await
-        .expect("Failed to load RoadForge road tile");
-    road_tile.set_filter(FilterMode::Nearest);
+    let preset_icons = [
+        load_texture("assets/icons/road_1_lane.png").await.ok(),
+        load_texture("assets/icons/road_2_lane.png").await.ok(),
+        load_texture("assets/icons/road_4_lane.png").await.ok(),
+        load_texture("assets/icons/road_6_lane.png").await.ok(),
+    ];
+    let eraser_icon = load_texture("assets/icons/erase_bulldozer.png").await.ok();
     let road_render_config = RoadRenderConfig::default();
     let mut road_mesh_cache = Vec::<RoadMeshCacheEntry>::new();
     let mut road_markings_cache = Vec::<RoadMeshCacheEntry>::new();
@@ -1170,8 +1630,53 @@ async fn main() {
                     &crossing_positions,
                     ROAD_SNAP_RADIUS,
                 );
+                let mut road_marking_clips = vec![Vec::<RoadMarkingClip>::new(); roads.len()];
+                let mut junctions = Vec::new();
+                for node in &road_nodes {
+                    if node.direction_count < 3
+                        || node.kind == RoadNodeKind::Endpoint
+                        || node.kind == RoadNodeKind::TwoWay
+                    {
+                        continue;
+                    }
+                    let arms = junction_arms(node, &roads);
+                    if arms.len() < 3 {
+                        continue;
+                    }
+                    if let Some(junction) = build_junction(arms, JUNCTION_CORNER_RADIUS) {
+                        for (arm_index, arm) in junction.arms.iter().enumerate() {
+                            let Some(source) = arm.source else {
+                                continue;
+                            };
+                            let distance = junction.stop_line_distance(arm_index);
+                            let (start_distance, end_distance) = if source.follows_segment {
+                                (
+                                    source.distance_along,
+                                    source.distance_along + distance,
+                                )
+                            } else {
+                                (
+                                    source.distance_along - distance,
+                                    source.distance_along,
+                                )
+                            };
+                            let clip = RoadMarkingClip {
+                                start_distance: start_distance.clamp(0.0, source.total_length),
+                                end_distance: end_distance.clamp(0.0, source.total_length),
+                            };
+                            if clip.end_distance > clip.start_distance {
+                                if let Some(road_clips) =
+                                    road_marking_clips.get_mut(source.road_index)
+                                {
+                                    road_clips.push(clip);
+                                }
+                            }
+                        }
+                        junctions.push((node.position, junction));
+                    }
+                }
                 set_camera(&camera);
-                for road in &roads {
+                for (road_index, road) in roads.iter().enumerate() {
                     draw_cached_road_segment(
                         road,
                         &road_render_config,
@@ -1181,22 +1686,40 @@ async fn main() {
                     draw_cached_road_markings(
                         road,
                         &road_render_config,
+                        &road_marking_clips[road_index],
                         &mut road_markings_cache,
                         &mut road_markings_cache_state,
                     );
                 }
                 draw_road_connectors(&roads, mouse_world);
 
-                for node in &road_nodes {
-                    if node.direction_count >= 3 {
-                        if let Some(mesh) = build_junction_mesh(node, &road_tile) {
-                            draw_mesh(&mesh);
-                        }
+                for (origin, junction) in &junctions {
+                    if let Some(mesh) =
+                        build_junction_asphalt_mesh(*origin, junction, &road_render_config)
+                    {
+                        draw_mesh(&mesh);
+                    }
+                    if let Some(mesh) =
+                        build_junction_markings_mesh(*origin, junction, &road_render_config)
+                    {
+                        draw_mesh(&mesh);
+                    }
+                    if let Some(mesh) =
+                        build_stop_lines_mesh(*origin, junction, &road_render_config)
+                    {
+                        draw_mesh(&mesh);
                     }
                 }
                 set_default_camera();
                 let toolbar_selection =
-                    draw_bottom_toolbar(mouse, tool_mode, &ui_font, selected_preset);
+                    draw_bottom_toolbar(
+                        mouse,
+                        tool_mode,
+                        &ui_font,
+                        selected_preset,
+                        &preset_icons,
+                        &eraser_icon,
+                    );
                 tool_mode = toolbar_selection.0;
                 selected_preset = toolbar_selection.1;
 
@@ -1240,6 +1763,7 @@ async fn main() {
                         let (mut preview, preview_intersections) =
                             snap_segment_to_network(raw_preview, &roads, &intersections);
                         preview.profile = preset_profile(selected_preset);
+                        preview = preview_lane_taper(&preview, &roads);
                         let turn_rejected = if preview.kind == RoadKind::CircularArc {
                             let half_width = preview.profile.width * 0.5;
                             let r_min = minimum_turn_radius(13.89, half_width, 0.0, 0.3);
@@ -1289,6 +1813,7 @@ async fn main() {
                                 for point in preview_intersections {
                                     intersections.push(RoadIntersection { position: point });
                                 }
+                                apply_lane_taper_at_connection(&mut roads, &mut preview);
                                 merge_collinear_segment(&mut roads, preview);
                             }
                             road_start = None;

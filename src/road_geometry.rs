@@ -147,6 +147,51 @@ fn cross2(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
 }
 
+pub fn fit_arc_from_tangent(start: Vec2, end: Vec2, start_tangent: Vec2) -> Option<TurnArc> {
+    let d0 = start_tangent.normalize_or_zero();
+    if d0.length_squared() <= f32::EPSILON {
+        return None;
+    }
+
+    let n0 = Vec2::new(-d0.y, d0.x);
+    let chord = end - start;
+    let denominator = 2.0 * n0.dot(chord);
+    if denominator.abs() <= 0.01 {
+        return None;
+    }
+
+    let lambda = chord.length_squared() / denominator;
+    let center = start + n0 * lambda;
+    let radius = lambda.abs();
+    if !radius.is_finite() || radius <= f32::EPSILON {
+        return None;
+    }
+
+    let r0 = start - center;
+    let r1 = end - center;
+    let start_angle = r0.y.atan2(r0.x);
+    let end_angle = r1.y.atan2(r1.x);
+    let ccw_tangent = Vec2::new(-start_angle.sin(), start_angle.cos());
+    let ccw = d0.dot(ccw_tangent) >= 0.0;
+    let mut sweep = end_angle - start_angle;
+    if ccw {
+        while sweep < 0.0 {
+            sweep += std::f32::consts::TAU;
+        }
+    } else {
+        while sweep > 0.0 {
+            sweep -= std::f32::consts::TAU;
+        }
+    }
+
+    Some(TurnArc {
+        center,
+        radius,
+        start_angle,
+        sweep,
+    })
+}
+
 pub fn fit_turn_arc(
     start: Vec2,
     end: Vec2,
@@ -300,16 +345,35 @@ pub fn lane_edge_offsets_at_length(
         return vec![0.0; profile.lanes.len() + 1];
     }
 
-    let active_lanes: Vec<LaneConfig> = profile
+    let active_lanes = lane_edges_with_active_lanes_at_length(profile, s, segment_length);
+    if active_lanes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut edges = Vec::with_capacity(active_lanes.len() + 1);
+    edges.push(active_lanes[0].1);
+    edges.extend(active_lanes.iter().map(|(_, _, to)| *to));
+    edges
+}
+
+pub fn lane_edges_with_active_lanes_at_length(
+    profile: &RoadProfile,
+    s: f32,
+    segment_length: f32,
+) -> Vec<(LaneConfig, f32, f32)> {
+    if profile.lanes.iter().any(|lane| {
+        !lane.width.is_finite() || lane.width <= 0.0
+    }) {
+        return Vec::new();
+    }
+
+    let active_lanes: Vec<(LaneConfig, f32)> = profile
         .lanes
         .iter()
         .filter_map(|lane| {
             let active_width = lane_width_at(lane, s, segment_length);
             if active_width > f32::EPSILON {
-                Some(LaneConfig {
-                    width: active_width,
-                    ..*lane
-                })
+                Some((*lane, active_width))
             } else {
                 None
             }
@@ -319,22 +383,30 @@ pub fn lane_edge_offsets_at_length(
         return Vec::new();
     }
 
-    let lane_width = active_lanes.iter().map(|lane| lane.width).sum::<f32>();
+    let lane_width = active_lanes.iter().map(|(_, width)| width).sum::<f32>();
     if lane_width <= f32::EPSILON {
-        return vec![0.0; active_lanes.len() + 1];
+        return Vec::new();
     }
 
-    let axis_offset = lane_axis_offset_profile(&active_lanes);
+    let axis_offset = lane_axis_offset_profile(&profile.lanes);
     let road_left = -lane_width * 0.5;
-    let mut edges = Vec::with_capacity(active_lanes.len() + 1);
+    let mut lane_edges = Vec::with_capacity(active_lanes.len());
     let mut travelled = 0.0;
-
-    edges.push(road_left - axis_offset);
-    for lane in &active_lanes {
-        travelled += lane.width;
-        edges.push(road_left + travelled - axis_offset);
+    let mut from = road_left - axis_offset;
+    for (lane, width) in active_lanes {
+        travelled += width;
+        let to = road_left + travelled - axis_offset;
+        lane_edges.push((
+            LaneConfig {
+                width,
+                ..lane
+            },
+            from,
+            to,
+        ));
+        from = to;
     }
-    edges
+    lane_edges
 }
 
 #[allow(dead_code)]
@@ -363,10 +435,9 @@ pub fn lane_offsets_at_length(profile: &RoadProfile, s: f32, segment_length: f32
 }
 
 /// Визначає відхилення осі від геометричного центру смуг у списку.
-/// Для односторонньої дороги вісь = лівий край смуг.
+/// Для односторонньої дороги вісь проходить через центр смуг.
 #[allow(dead_code)]
 fn lane_axis_offset(profile: &RoadProfile) -> f32 {
-    let lane_width = profile.lanes.iter().map(|lane| lane.width).sum::<f32>();
     let all_forward = profile
         .lanes
         .iter()
@@ -377,9 +448,10 @@ fn lane_axis_offset(profile: &RoadProfile) -> f32 {
         .all(|lane| lane.direction == LaneDirection::Backward);
 
     if all_forward || all_backward {
-        return -lane_width * 0.5;
+        return 0.0;
     }
 
+    let lane_width = profile.lanes.iter().map(|lane| lane.width).sum::<f32>();
     let mut before_axis = 0.0;
     let mut previous: Option<LaneDirection> = None;
     for lane in &profile.lanes {
@@ -402,7 +474,7 @@ fn lane_axis_offset_profile(lanes: &[LaneConfig]) -> f32 {
         .all(|lane| lane.direction == LaneDirection::Backward);
 
     if all_forward || all_backward {
-        return -lane_width * 0.5;
+        return 0.0;
     }
 
     let mut before_axis = 0.0;
@@ -889,15 +961,15 @@ mod tests {
             width: 32.0,
             lanes: vec![LaneConfig::normal(32.0, LaneDirection::Forward)],
         };
-        assert_eq!(lane_edge_offsets(&one), vec![0.0, 32.0]);
-        assert_eq!(lane_offsets(&one), vec![16.0]);
+        assert_eq!(lane_edge_offsets(&one), vec![-16.0, 16.0]);
+        assert_eq!(lane_offsets(&one), vec![0.0]);
 
         let two = RoadProfile {
             width: 64.0,
             lanes: vec![LaneConfig::normal(32.0, LaneDirection::Forward); 2],
         };
-        assert_eq!(lane_edge_offsets(&two), vec![0.0, 32.0, 64.0]);
-        assert_eq!(lane_offsets(&two), vec![16.0, 48.0]);
+        assert_eq!(lane_edge_offsets(&two), vec![-32.0, 0.0, 32.0]);
+        assert_eq!(lane_offsets(&two), vec![-16.0, 16.0]);
 
         let three = RoadProfile {
             width: 96.0,
@@ -940,11 +1012,11 @@ mod tests {
             width: 64.0,
             lanes: vec![LaneConfig::normal(32.0, LaneDirection::Forward); 2],
         };
-        assert_eq!(lane_offsets(&profile), vec![16.0, 48.0]);
+        assert_eq!(lane_offsets(&profile), vec![-16.0, 16.0]);
         profile.lanes.push(LaneConfig::normal(32.0, LaneDirection::Forward));
-        assert_eq!(lane_offsets(&profile), vec![16.0, 48.0, 80.0]);
+        assert_eq!(lane_offsets(&profile), vec![-32.0, 0.0, 32.0]);
         profile.lanes.pop();
-        assert_eq!(lane_offsets(&profile), vec![16.0, 48.0]);
+        assert_eq!(lane_offsets(&profile), vec![-16.0, 16.0]);
     }
 
     #[test]
@@ -1036,6 +1108,35 @@ mod tests {
     }
 
     #[test]
+    fn active_lane_edges_keep_direction_data_after_taper_filtering() {
+        let profile = RoadProfile {
+            width: 68.0,
+            lanes: vec![
+                LaneConfig {
+                    start: 0.3,
+                    end: 1.0,
+                    taper_length: 20.0,
+                    ..LaneConfig::normal(34.0, LaneDirection::Backward)
+                },
+                LaneConfig::normal(34.0, LaneDirection::Forward),
+            ],
+        };
+
+        let early = lane_edges_with_active_lanes_at_length(&profile, 0.1, 100.0);
+        assert_eq!(early.len(), 1);
+        assert_eq!(early[0].0.direction, LaneDirection::Forward);
+        assert!((early[0].1 + 17.0).abs() < 0.001);
+        assert!((early[0].2 - 17.0).abs() < 0.001);
+
+        let middle = lane_edges_with_active_lanes_at_length(&profile, 0.5, 100.0);
+        assert_eq!(middle.len(), 2);
+        assert_eq!(middle[0].0.direction, LaneDirection::Backward);
+        assert_eq!(middle[1].0.direction, LaneDirection::Forward);
+        assert!((middle[0].1 + 34.0).abs() < 0.001);
+        assert!(middle[0].2.abs() < 0.001);
+    }
+
+    #[test]
     fn full_range_lane_matches_previous_geometry() {
         let lane = LaneConfig::normal(34.0, LaneDirection::Forward);
         let profile = RoadProfile {
@@ -1095,6 +1196,34 @@ mod tests {
             for offset in edges {
                 assert!(max_safe_offset(100.0, offset));
             }
+        }
+    }
+
+    #[test]
+    fn taper_keeps_two_lane_axis_between_four_lane_outer_tapers() {
+        let mut four_lane = RoadProfile {
+            width: 136.0,
+            lanes: vec![
+                LaneConfig {
+                    start: 0.0,
+                    end: 0.88,
+                    ..LaneConfig::normal(34.0, LaneDirection::Backward)
+                },
+                LaneConfig::normal(34.0, LaneDirection::Backward),
+                LaneConfig::normal(34.0, LaneDirection::Forward),
+                LaneConfig {
+                    start: 0.0,
+                    end: 0.88,
+                    ..LaneConfig::normal(34.0, LaneDirection::Forward)
+                },
+            ],
+        };
+        four_lane.width = 136.0;
+
+        for step in [0.25, 0.5, 0.75] {
+            let edges = lane_edge_offsets_at_length(&four_lane, step, 200.0);
+            assert!(edges.len() >= 3);
+            assert!(edges.iter().any(|edge| edge.abs() < 0.01));
         }
     }
 
@@ -1334,6 +1463,29 @@ mod tests {
             assert!((arc.point(0.5).distance(arc.center) - arc.radius).abs() < 0.001);
             assert!(arc.angle_degrees() >= degrees - 0.001);
         }
+    }
+
+    #[test]
+    fn arc_from_tangent_reaches_end_and_matches_start_direction() {
+        let start = Vec2::new(0.0, 0.0);
+        let end = Vec2::new(50.0, 50.0);
+        let tangent = Vec2::new(1.0, 0.0);
+        let arc = fit_arc_from_tangent(start, end, tangent).unwrap();
+
+        assert!(arc.point(0.0).distance(start) < 0.001);
+        assert!(arc.point(1.0).distance(end) < 0.001);
+        assert!(arc.tangent(0.0).dot(tangent) > 0.999);
+        assert!((arc.radius - 50.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn arc_from_tangent_returns_none_for_a_straight_chord() {
+        assert!(fit_arc_from_tangent(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(100.0, 0.0),
+            Vec2::new(1.0, 0.0),
+        )
+        .is_none());
     }
 
     #[test]

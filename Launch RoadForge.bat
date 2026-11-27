@@ -2,8 +2,9 @@
 setlocal
 cd /d "%~dp0"
 
-set "CARGO_HOME=%~dp0.rust\cargo"
-set "RUSTUP_HOME=%~dp0.rust\rustup"
+set "RUST_TOOLCHAIN_HOME=%~dp0..\LangCode\.rust"
+set "CARGO_HOME=%RUST_TOOLCHAIN_HOME%\cargo"
+set "RUSTUP_HOME=%RUST_TOOLCHAIN_HOME%\rustup"
 set "PATH=%CARGO_HOME%\bin;%PATH%"
 
 "%CARGO_HOME%\bin\cargo.exe" run

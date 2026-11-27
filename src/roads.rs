@@ -245,6 +245,7 @@ impl RoadSegment {
         }
     }
 
+    #[allow(dead_code)]
     pub fn curved(start: Vec2, end: Vec2, control_start: Vec2, control_end: Vec2) -> Self {
         Self {
             start,
